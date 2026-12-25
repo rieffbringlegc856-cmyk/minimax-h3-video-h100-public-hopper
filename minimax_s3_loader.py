@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 class MiniMax_S3_BatchLoader:
     MAX_VIDEO_SIDE = 768
     TARGET_VIDEO_FPS = 24.0
-    MAX_VIDEO_FRAMES = 241  # ~10 секунд при 24 fps
+    MAX_VIDEO_FRAMES = 362  # 15 s, aligned to 17k+5
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -23,6 +23,8 @@ class MiniMax_S3_BatchLoader:
             "optional": {
                 "image_urls": ("STRING", {"multiline": True, "default": "[]"}),
                 "video_urls": ("STRING", {"multiline": True, "default": "[]"}),
+                "video_frames": ("INT", {"default": 362, "min": 5, "max": 362}),
+                "use_video_audio": ("BOOLEAN", {"default": True}),
                 "audio_urls": ("STRING", {"multiline": True, "default": "[]"}),
             },
         }
@@ -70,6 +72,8 @@ class MiniMax_S3_BatchLoader:
             for rf in resampled_frames:
                 arr = rf.to_ndarray()  # shape: (channels, samples), float32
                 chunks.append(arr)
+            if sum(x.shape[-1] for x in chunks) >= target_rate * 15:
+                break
 
         # Сбрасываем буфер ресемплера
         for rf in resampler.resample(None):
@@ -78,7 +82,7 @@ class MiniMax_S3_BatchLoader:
         if not chunks:
             return None
 
-        waveform_np = np.concatenate(chunks, axis=1)  # (channels, total_samples)
+        waveform_np = np.concatenate(chunks, axis=1)[:, :target_rate * 15].copy()  # (channels, total_samples)
         waveform = torch.from_numpy(waveform_np).unsqueeze(0).float()  # (1, channels, samples)
         return {"waveform": waveform, "sample_rate": int(target_rate)}
 
@@ -97,55 +101,71 @@ class MiniMax_S3_BatchLoader:
             return pil_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
         return pil_img
 
-    def _load_video(self, url):
+    def _load_video(self, url, video_frames=362, use_video_audio=True):
         buf = self._download_bytes(url)
-        container = av.open(buf)
-
-        if len(container.streams.video) == 0:
-            raise ValueError("В файле отсутствует видеопоток")
-
-        v_stream = container.streams.video[0]
-        src_fps = float(v_stream.average_rate) if v_stream.average_rate else self.TARGET_VIDEO_FPS
-        step = max(1, int(round(src_fps / self.TARGET_VIDEO_FPS))) if src_fps > self.TARGET_VIDEO_FPS + 2 else 1
-
-        frames = []
-        for idx, frame in enumerate(container.decode(video=0)):
-            if idx % step != 0:
-                continue
-            pil_img = self._resize_pil_frame(frame.to_image().convert("RGB"))
-            img_np = np.array(pil_img, dtype=np.float32) / 255.0
-            frames.append(img_np)
-            if len(frames) >= self.MAX_VIDEO_FRAMES:
-                break
-
-        if not frames:
-            raise ValueError("Не удалось декодировать ни одного кадра из видео")
-
-        video_tensor = torch.from_numpy(np.stack(frames))  # (F, H, W, C)
-        print(
-            f"[MiniMax_S3] Видео декодировано: {video_tensor.shape[0]} кадров, "
-            f"разрешение {video_tensor.shape[2]}x{video_tensor.shape[1]} (исх. ~{src_fps:.1f} fps)",
-            flush=True,
-        )
-
-        # Извлекаем аудиодорожку из того же буфера
-        audio_dict = None
-        if len(container.streams.audio) > 0:
+        limit = min(int(video_frames), self.MAX_VIDEO_FRAMES)
+        # Sample presentation timestamps, not integer FPS strides. Fit a small
+        # duration mismatch to the requested grid without losing the last cut.
+        with av.open(buf) as container:
+            stream = container.streams.video[0]
+            fps = float(stream.average_rate or 24)
+            seconds = float(stream.duration * stream.time_base) if stream.duration else 0
+            nominal = limit / self.TARGET_VIDEO_FPS
+            fit = seconds if seconds and abs(seconds - nominal) < 0.75 else nominal
+            step = fit / limit
+            has_audio = bool(container.streams.audio)
+            pixels = None
+            count = 0
+            first = None
+            for index, frame in enumerate(container.decode(video=0)):
+                ts = frame.time if frame.time is not None else index / fps
+                if first is None:
+                    first = ts
+                if ts - first + 0.5 / fps < count * step:
+                    continue
+                image = self._resize_pil_frame(frame.to_image().convert("RGB"))
+                if pixels is None:
+                    pixels = np.empty((limit, image.height, image.width, 3), dtype=np.uint8)
+                while count < limit and count * step <= ts - first + 0.5 / fps:
+                    pixels[count] = np.asarray(image)
+                    count += 1
+                if count == limit:
+                    break
+        if count < 5:
+            raise ValueError("Reference needs at least 5 frames")
+        tensor = torch.from_numpy(pixels[:count]).float().div_(255)
+        print(f"[refs] {fps:g} fps -> {count} frames, {tensor.shape[2]}x{tensor.shape[1]}", flush=True)
+        audio = None
+        if use_video_audio and has_audio:
             buf.seek(0)
-            with av.open(buf) as audio_container:
-                audio_dict = self._decode_audio_from_container(audio_container)
-                if audio_dict:
-                    print(
-                        f"[MiniMax_S3] Аудио из видео извлечено: "
-                        f"{audio_dict['waveform'].shape[-1]} сэмплов @ {audio_dict['sample_rate']} Hz",
-                        flush=True,
-                    )
+            with av.open(buf) as container:
+                audio = self._decode_audio_from_container(container)
+        return tensor, audio
 
-        container.close()
-        return video_tensor, audio_dict
+    @staticmethod
+    def room_foley():
+        # Original non-musical room tone, cloth movement, sofa and palm contacts.
+        import wave
+        rate = 32000
+        rng = np.random.default_rng(42)
+        def noise(n, width):
+            return np.convolve(rng.normal(size=n), np.ones(width)/np.sqrt(width), "same")
+        x = noise(14*rate, 110) * 0.002
+        for t, length, gain, width in ((0.15,0.8,.026,10),(2.8,1,.04,24),
+                (3.7,.45,.05,95),(4.45,.68,.032,8),(5.14,.36,.043,28),
+                (6.48,.5,.018,12),(8.64,.55,.036,80),(9.1,.15,.09,160),
+                (10.4,.43,.018,14),(12.48,.49,.032,10),(13.38,.36,.025,23)):
+            start, n = int(rate*t), int(rate*length)
+            x[start:start+n] += gain*noise(n,width)*np.hanning(n)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setparams((1,2,rate,0,"NONE",""))
+            w.writeframes((np.clip(x,-1,1)*32767).astype("<i2").tobytes())
+        buf.seek(0)
+        return buf
 
     def _load_audio(self, url):
-        buf = self._download_bytes(url)
+        buf = self.room_foley() if url == "builtin:room-foley" else self._download_bytes(url)
         with av.open(buf) as container:
             audio_dict = self._decode_audio_from_container(container)
         if not audio_dict:
@@ -191,7 +211,8 @@ class MiniMax_S3_BatchLoader:
         ):
             for index, url in enumerate(urls, 1):
                 try:
-                    value = decode(url)
+                    value = (decode(url, kwargs.get("video_frames", 362), kwargs.get("use_video_audio", True))
+                             if kind == "videos" else decode(url))
                     if kind == "videos":
                         value, audio = value
                         refs["video_audios"].append(audio)
