@@ -22,7 +22,7 @@ class VideoTests(unittest.TestCase):
         g = self.graph(use_refiner=True)
         for node in ("9", "9571", "9574"):
             self.assertEqual(g[node]["inputs"]["model"], ["47", 0])
-        self.assertEqual(g["9582"]["inputs"]["samples"], ["9574", 0])
+        self.assertEqual(g["9582"]["iфnputs"]["samples"], ["9574", 0])
         self.assertEqual(g["9572"]["inputs"]["noise_seed"], 0)
 
     def test_reject_corruption(self):
@@ -31,6 +31,20 @@ class VideoTests(unittest.TestCase):
             g["9"]["inputs"]["model"] = [bad, 0]
             with self.assertRaises(ValueError):
                 h.reachable(g)
+
+    def test_full_scene(self):
+        g = self.graph(duration=14, video_urls=["v"], image_urls=["a","b"],
+                       use_video_audio=False, audio_urls=["builtin:room-foley"], require_audio=True)
+        n = g["9589"]["inputs"]
+        self.assertEqual(n["length"], 345)
+        self.assertEqual(g["9860"]["inputs"]["video_frames"], 345)
+        self.assertFalse(g["9860"]["inputs"]["use_video_audio"])
+        self.assertNotIn("ref_video_audios.ref_video_audio_0", n)
+        self.assertEqual(n["ref_audios.ref_audio_0"], ["9862", 15])
+        self.assertIn("9580", g)
+        self.assertNotIn("9574", g)
+        with self.assertRaises(ValueError):
+            self.graph(duration=16)
 
     def test_text(self):
         g = self.graph()
@@ -104,7 +118,7 @@ class VideoTests(unittest.TestCase):
             mod = importlib.import_module("minimax_s3_loader")
             loader = mod.MiniMax_S3_BatchLoader()
             loader._load_image = lambda url: url
-            loader._load_video = lambda url: ("video", "soundtrack")
+            loader._load_video = lambda url, *args: ("video", "soundtrack")
             loader._load_audio = lambda url: "sound"
             refs, = loader.load_media('["a", "b", "c"]', '["v"]', '["s"]')
             out = mod.MiniMaxH3ReferenceSplitter().split(refs)
