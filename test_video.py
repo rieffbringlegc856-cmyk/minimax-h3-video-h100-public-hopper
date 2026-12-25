@@ -47,7 +47,7 @@ class VideoTests(unittest.TestCase):
             self.graph(duration=16)
 
     def test_text(self):
-        g = self.graph()
+        g = self.graph(generate_audio=True)
         self.assertNotIn("9860", g)
         self.assertNotIn("9574", g)
         self.assertIn("9580", g)
@@ -55,7 +55,7 @@ class VideoTests(unittest.TestCase):
         self.assertEqual((n["width"], n["height"], n["length"]), (864, 480, 56))
 
     def test_log44_references(self):
-        g = self.graph(image_urls=["a","b","c"], video_urls=["v"])
+        g = self.graph(image_urls=["a","b","c"], video_urls=["v"], generate_audio=True)
         n = g["9589"]["inputs"]
         self.assertEqual(n["ref_images.ref_image_2"], ["9862", 2])
         self.assertEqual(n["ref_videos.ref_video_0"], ["9862", 9])
@@ -65,7 +65,8 @@ class VideoTests(unittest.TestCase):
 
     def test_lora_switch(self):
         items = [{"name": "example"}] * 4
-        self.assertNotIn("9657:1", self.graph(loras=items))
+        with self.assertRaisesRegex(ValueError, "ENABLE_LORAS=1"):
+            self.graph(loras=items)
         os.environ["ENABLE_LORAS"] = "1"
         for count in range(1, 5):
             g = self.graph(loras=items[:count])
@@ -84,13 +85,13 @@ class VideoTests(unittest.TestCase):
     def test_preflight(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(h, "MODELS", Path(folder)):
             with self.assertRaisesRegex(RuntimeError, "Unregistered nodes.*minimax_h3_audio_vae_fp32"):
-                h.preflight(self.graph(), {})
+                h.preflight(self.graph(generate_audio=True), {})
 
     def test_error_node(self):
         status = {"messages": [["execution_error", {"node_id": "9580", "exception_message": "test"}]]}
         with patch.object(h, "api", return_value={"p": {"status": status}}):
             with self.assertRaisesRegex(RuntimeError, "9580 VAEDecodeAudio"):
-                h.wait_result("p", self.graph())
+                h.wait_result("p", self.graph(generate_audio=True))
 
     def test_missing_and_uploaded_video(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(h, "OUTPUT", Path(folder)):
@@ -98,9 +99,10 @@ class VideoTests(unittest.TestCase):
             job = {"outputs": {"9546": {"images": [{"filename": f.name}]}},
                    "status": {"status_str": "success"}}
             with patch.object(h, "api", return_value={"p": job, "prompt_id": "p"}), \
-                 patch.object(h, "preflight"), patch.object(h, "upload") as upload:
+                 patch.object(h, "preflight"), patch.object(h, "inspect_video"), \
+                 patch.object(h, "upload") as upload:
                 def run():
-                    return h.handler({"input": self.data})
+                    return h.handler({"input": dict(self.data, exact_duration=False)})
                 self.assertEqual(run()["status"], "incomplete_or_failed")
                 upload.assert_not_called()
                 f.write_bytes(b"mock")
@@ -111,6 +113,59 @@ class VideoTests(unittest.TestCase):
                 upload.return_value = {"url": "https://example.invalid/video.mp4"}
                 self.assertEqual(run()["videos"][0]["url"], upload.return_value["url"])
                 self.assertFalse(f.exists())
+
+    def test_defaults(self):
+        with patch.object(h, "preflight"), patch.object(h, "api") as api:
+            response = h.handler({"input": {"prompt": "bird", "check_only": True}})
+            api.assert_not_called()
+        self.assertEqual(response["status"], "ready")
+        m = response["metrics"]
+        for key, value in dict(width=864, height=480, steps=10, duration=6, frames=158,
+                               audio=False, refiner=False, exact_duration=True, loras=[]).items():
+            self.assertEqual(m[key], value)
+
+    def test_audio_toggle(self):
+        for flag in (True, False, True):
+            g = self.graph(generate_audio=flag, video_urls=["v"])
+            self.assertEqual("9580" in g, flag)
+            self.assertEqual("9859:9855" in g, flag)
+            self.assertEqual(g["9860"]["inputs"]["use_video_audio"], flag)
+        self.assertIn("9580", self.graph(audio_urls=["a"]))
+        self.assertIn("9580", self.graph(require_audio=True))
+        for bad in (dict(generate_audio="false"), dict(generate_audio=False, audio_urls=["a"]),
+                    dict(generate_audio=False, require_audio=True)):
+            with self.assertRaises(ValueError):
+                self.graph(**bad)
+        os.environ["DECODE_AUDIO"] = "0"
+        with self.assertRaisesRegex(ValueError, "DECODE_AUDIO=1"):
+            self.graph(generate_audio=True)
+
+    def test_graph_metrics(self):
+        os.environ["ENABLE_LORAS"] = "1"
+        items = [dict(name="first.safetensors", strength=0.5), dict(name="second.safetensors", strength=0.8)]
+        data = dict(self.data, loras=items, image_urls=["a", "b"], use_refiner=True,
+                    generate_audio=True, video_urls=["v"], use_video_audio=False)
+        g = h.build_graph(data)
+        m = h.graph_metrics(g, data)
+        self.assertEqual(m["loras"], items)
+        self.assertEqual((m["image_refs"], m["video_refs"], m["audio_refs"]), (2, 1, 0))
+        self.assertEqual((m["refiner_steps"], m["seed"], m["video_audio"]), (4, 0, False))
+        with tempfile.TemporaryDirectory() as folder, patch.object(h, "MODELS", Path(folder)):
+            with self.assertRaisesRegex(RuntimeError, "loras/first.safetensors"):
+                h.preflight(g, {})
+
+    def test_mp4_metadata(self):
+        av = MagicMock()
+        streams = av.open.return_value.__enter__.return_value.streams
+        streams.video = [MagicMock(width=864, height=480, frames=144, duration=144, time_base=1/24)]
+        streams.audio = []
+        m = dict(audio=False, duration=6, exact_duration=True)
+        with patch.dict(sys.modules, av=av):
+            h.inspect_video("test.mp4", m)
+            self.assertEqual((m["output_frames"], m["output_seconds"]), (144, 6))
+            streams.audio = [object()]
+            with self.assertRaisesRegex(RuntimeError, "audio mismatch"):
+                h.inspect_video("test.mp4", m)
 
     def test_loader_slots_and_errors(self):
         mocks = {name: MagicMock() for name in ("torch", "PIL", "requests", "av", "numpy")}
