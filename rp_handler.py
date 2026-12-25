@@ -17,6 +17,7 @@ OUTPUT = ROOT / "output"
 COMFY = "http://127.0.0.1:8188"
 PROCESS = None
 SCHEMA = {}
+DEFAULT_DURATION = 6
 VAES = {"fp16": "minimax_h3_video_vae_fp16.safetensors",
         "int8": "MiniMax/minimax_h3_video_vae_int8_convrot.safetensors"}
 S3_VARS = ("S3_BUCKET_NAME", "S3_ACCESS_KEY", "S3_SECRET_KEY")
@@ -61,11 +62,9 @@ def build_graph(data):
     if vae not in VAES:
         raise ValueError("VIDEO_VAE must be fp16 or int8")
     put("9859:9854", vae_name=VAES[vae])
-    audio = os.getenv("DECODE_AUDIO", "1") != "0"
-    if not audio:
-        del graph["9547"]["inputs"]["audio"]
-        del graph["9589"]["inputs"]["audio_vae"]
-
+    for key in ("generate_audio", "require_audio", "use_video_audio", "use_refiner", "exact_duration"):
+        if key in data and not isinstance(data[key], bool):
+            raise ValueError(f"{key} must be true or false")
     groups = {}
     for kind, limit in (("image", 9), ("video", 3), ("audio", 3)):
         urls = data.get(kind + "_urls") or []
@@ -76,8 +75,17 @@ def build_graph(data):
             raise ValueError(f"Invalid {kind}_urls (maximum {limit})")
         groups[kind] = urls
         put("9860", **{kind + "_urls": json.dumps(urls)})
-    if groups["audio"] and not audio:
-        raise ValueError("Audio references require DECODE_AUDIO=1")
+    # Keep explicit audio requests from v3 clients working.
+    needs_audio = bool(groups["audio"] or data.get("require_audio") or
+                       (groups["video"] and data.get("use_video_audio")))
+    audio = data.get("generate_audio", needs_audio)
+    if needs_audio and not audio:
+        raise ValueError("Audio references or audio flags conflict with generate_audio=false")
+    if audio and os.getenv("DECODE_AUDIO", "1") == "0":
+        raise ValueError("Audio disabled on endpoint: set DECODE_AUDIO=1 and install the audio VAE")
+    if not audio:
+        del graph["9547"]["inputs"]["audio"]
+        del graph["9589"]["inputs"]["audio_vae"]
     source = "9589" if any(groups.values()) else "9607"
     for kind, offset in (("image", 0), ("video", 9), ("video_audio", 12), ("audio", 15)):
         if kind == "video_audio" and not (audio and data.get("use_video_audio", True) is True):
@@ -85,10 +93,10 @@ def build_graph(data):
         for i in range(len(groups[kind.split("_")[0]])):
             put("9589", **{f"ref_{kind}s.ref_{kind}_{i}": ["9862", offset + i]})
 
-    duration = float(data.get("duration", 10))
-    side = int(data.get("longest_side") or data.get("scale_to_length") or 1280)
+    duration = float(data.get("duration", DEFAULT_DURATION))
+    side = int(data.get("longest_side") or data.get("scale_to_length") or 853)
     ratio = data.get("aspect_ratio", "16:9")
-    steps = int(data.get("steps", 8))
+    steps = int(data.get("steps", 10))
     if not 0 < duration <= 15 or not 256 <= side <= 1280 or not 1 <= steps <= 100:
         raise ValueError("Expected duration (0,15], side 256..1280 and steps 1..100")
     if ratio not in ("16:9", "9:16", "1:1", "3:4", "4:3", "21:9", "9:21", "3:2", "2:3"):
@@ -98,8 +106,6 @@ def build_graph(data):
     frames = max(5, round(duration * 24))
     frames += (5 - frames) % 17
     put("9860", video_frames=frames, use_video_audio=audio and data.get("use_video_audio", True) is True)
-    if data.get("require_audio") is True and not audio:
-        raise ValueError("Set DECODE_AUDIO=1 and install the audio VAE")
     prompt = data.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("Missing prompt")
@@ -122,16 +128,16 @@ def build_graph(data):
         put("9582", samples=["9574", 0])
 
     loras = data.get("loras") or []
-    if os.getenv("ENABLE_LORAS") != "1":
-        if loras:
-            print("[graph] LoRA disabled, ignoring selection")
-        loras = []
+    if loras and os.getenv("ENABLE_LORAS") != "1":
+        raise ValueError("LoRAs requested but disabled: set ENABLE_LORAS=1")
     if not isinstance(loras, list) or len(loras) > 4:
         raise ValueError("Maximum four LoRAs")
     prev = "47"
     for i, row in enumerate(loras, 1):
+        if not isinstance(row, dict):
+            raise ValueError(f"LoRA #{i} must contain a name and optional strength")
         name = row.get("name") or row.get("file") or ""
-        if not re.fullmatch(r"[\w. -]+", name):
+        if not isinstance(name, str) or not re.fullmatch(r"[\w. -]+", name):
             raise ValueError("Invalid LoRA file name")
         if not name.endswith(".safetensors"):
             name += ".safetensors"
@@ -160,7 +166,7 @@ def preflight(graph, schema):
             if name:
                 path = MODELS / folder / name
                 if not path.is_file() or path.stat().st_size == 0:
-                    issues.append(f"{node}: missing {folder}/{name}")
+                    issues.append(f"{node}: missing or empty model /runpod-volume/ComfyUI/models/{folder}/{name}")
     missing_vars = [key for key in S3_VARS if not os.getenv(key)]
     if missing_vars:
         issues.append("Missing S3 settings: " + ", ".join(missing_vars))
@@ -279,12 +285,54 @@ def conform(file, frames, duration, audio):
     return out
 
 
+def graph_metrics(graph, data):
+    fields = (graph.get("9589") or graph["9607"])["inputs"]
+    result = dict(width=fields["width"], height=fields["height"], frames=fields["length"],
+                  duration=float(data.get("duration", DEFAULT_DURATION)),
+                  exact_duration=data.get("exact_duration", True),
+                  seed=graph["9572"]["inputs"]["noise_seed"],
+                  steps=graph["9571"]["inputs"]["steps"],
+                  sampler_name=graph["10"]["inputs"]["sampler_name"],
+                  scheduler=graph["9571"]["inputs"]["scheduler"],
+                  video_vae=graph["9859:9854"]["inputs"]["vae_name"],
+                  audio="9580" in graph, refiner="9574" in graph,
+                  video_audio="ref_video_audios.ref_video_audio_0" in fields,
+                  loras=[])
+    for kind in ("image", "video", "audio"):
+        result[kind + "_refs"] = sum(k.startswith(f"ref_{kind}s.") for k in fields)
+    for node in graph.values():
+        if node["class_type"] == "LoraLoaderModelOnly":
+            inputs = node["inputs"]
+            result["loras"].append(dict(name=inputs["lora_name"], strength=inputs["strength_model"]))
+    if result["refiner"]:
+        ref = graph["9574"]["inputs"]
+        result.update(refiner_thick=ref["steps"], refiner_steps=ref["steps"] - ref["start_at_step"])
+    return result
+
+
+def inspect_video(file, metrics):
+    import av
+    with av.open(str(file)) as container:
+        video = container.streams.video[0]
+        has_audio = bool(container.streams.audio)
+        if has_audio != metrics["audio"]:
+            raise RuntimeError(f"MP4 audio mismatch: expected {metrics['audio']}, got {has_audio}")
+        metrics.update(output_width=video.width, output_height=video.height, output_audio=has_audio)
+        if video.frames:
+            metrics["output_frames"] = video.frames
+            if metrics["exact_duration"] and video.frames != round(metrics["duration"] * 24):
+                raise RuntimeError(f"Unexpected MP4 frame count: {video.frames}")
+        if video.duration is not None:
+            metrics["output_seconds"] = round(float(video.duration * video.time_base), 3)
+
+
 def handler(event):
     begin = time.monotonic()
     metrics = {}
     stage, pid = "workflow", None
     try:
         graph = build_graph(event["input"])
+        metrics = graph_metrics(graph, event["input"])
         stage = "preflight"
         if PROCESS is not None and PROCESS.poll() is not None:
             start()
@@ -294,9 +342,6 @@ def handler(event):
         print("[ready]", source["class_type"], fields["width"], fields["height"],
               "frames", fields["length"], "vae", graph["9859:9854"]["inputs"]["vae_name"],
               "decode_audio", "9580" in graph)
-        metrics.update(frames=fields["length"], audio="9580" in graph,
-                       refiner="9574" in graph, video_audio="ref_video_audios.ref_video_audio_0" in fields,
-                       audio_refs=sum(k.startswith("ref_audios.") for k in fields))
         if event["input"].get("check_only") is True:
             return {"status": "ready", "nodes": len(graph), "metrics": metrics}
         stage = "validation"
@@ -305,11 +350,11 @@ def handler(event):
         stage = "execution"
         file = wait_result(pid, graph)
         metrics["comfy_seconds"] = round(time.monotonic() - begin, 2)
-        if event["input"].get("exact_duration") is True:
+        if metrics["exact_duration"]:
             stage = "conform"
-            seconds = float(event["input"].get("duration", 10))
-            file = conform(file, fields["length"], seconds, "9580" in graph)
-            metrics["output_frames"] = round(seconds * 24)
+            file = conform(file, fields["length"], metrics["duration"], metrics["audio"])
+        stage = "inspect"
+        inspect_video(file, metrics)
         stage = "s3"
         upload_start = time.monotonic()
         video = upload(file, pid)
