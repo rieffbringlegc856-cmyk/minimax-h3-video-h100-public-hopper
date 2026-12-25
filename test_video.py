@@ -22,7 +22,7 @@ class VideoTests(unittest.TestCase):
         g = self.graph(use_refiner=True)
         for node in ("9", "9571", "9574"):
             self.assertEqual(g[node]["inputs"]["model"], ["47", 0])
-        self.assertEqual(g["9582"]["iфnputs"]["samples"], ["9574", 0])
+        self.assertEqual(g["9582"]["inputs"]["samples"], ["9574", 0])
         self.assertEqual(g["9572"]["inputs"]["noise_seed"], 0)
 
     def test_reject_corruption(self):
