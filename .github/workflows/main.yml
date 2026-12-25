@@ -39,6 +39,6 @@ jobs:
           file: ./Dockerfile
           push: true
           tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/minimax-h3-h100:v3-av
+            ${{ secrets.DOCKERHUB_USERNAME }}/minimax-h3-h100:v4-controls
             ${{ secrets.DOCKERHUB_USERNAME }}/minimax-h3-h100:test-${{ github.sha }}
 
