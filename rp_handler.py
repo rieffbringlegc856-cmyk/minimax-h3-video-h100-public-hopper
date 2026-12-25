@@ -80,7 +80,7 @@ def build_graph(data):
         raise ValueError("Audio references require DECODE_AUDIO=1")
     source = "9589" if any(groups.values()) else "9607"
     for kind, offset in (("image", 0), ("video", 9), ("video_audio", 12), ("audio", 15)):
-        if kind == "video_audio" and not audio:
+        if kind == "video_audio" and not (audio and data.get("use_video_audio", True) is True):
             continue
         for i in range(len(groups[kind.split("_")[0]])):
             put("9589", **{f"ref_{kind}s.ref_{kind}_{i}": ["9862", offset + i]})
@@ -89,14 +89,17 @@ def build_graph(data):
     side = int(data.get("longest_side") or data.get("scale_to_length") or 1280)
     ratio = data.get("aspect_ratio", "16:9")
     steps = int(data.get("steps", 8))
-    if not 0 < duration <= 10 or not 256 <= side <= 1280 or not 1 <= steps <= 100:
-        raise ValueError("Expected duration (0,10], side 256..1280 and steps 1..100")
+    if not 0 < duration <= 15 or not 256 <= side <= 1280 or not 1 <= steps <= 100:
+        raise ValueError("Expected duration (0,15], side 256..1280 and steps 1..100")
     if ratio not in ("16:9", "9:16", "1:1", "3:4", "4:3", "21:9", "9:21", "3:2", "2:3"):
         raise ValueError("Unsupported aspect_ratio")
     a, b = map(int, ratio.split(":"))
     width, height = (max(32, round(side * n / max(a, b) / 32) * 32) for n in (a, b))
     frames = max(5, round(duration * 24))
     frames += (5 - frames) % 17
+    put("9860", video_frames=frames, use_video_audio=audio and data.get("use_video_audio", True) is True)
+    if data.get("require_audio") is True and not audio:
+        raise ValueError("Set DECODE_AUDIO=1 and install the audio VAE")
     prompt = data.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("Missing prompt")
@@ -255,7 +258,30 @@ def upload(file, pid):
     return {"filename": file.name, "url": base.rstrip("/") + "/" + key, "s3_key": key}
 
 
+def conform(file, frames, duration, audio):
+    # Preserve the final shot when MiniMax rounds 336 up to 345 frames.
+    target = round(duration * 24)
+    if target < 1:
+        raise ValueError("Requested duration shorter than one frame")
+    out = file.with_name(file.stem + "_exact.mp4")
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(file),
+           "-map", "0:v:0", "-vf", f"settb=AVTB,setpts=(PTS-STARTPTS)*{target}/{frames},fps=24,tpad=stop_mode=clone:stop_duration=1,trim=end_frame={target}",
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-pix_fmt", "yuv420p"]
+    if audio:
+        cmd += ["-map", "0:a:0", "-af", f"atempo={frames/target},apad,atrim=duration={target/24}",
+                "-c:a", "aac", "-b:a", "192k"]
+    else:
+        cmd += ["-an"]
+    subprocess.run(cmd + ["-movflags", "+faststart", str(out)], check=True, timeout=180)
+    if not out.stat().st_size:
+        raise RuntimeError("Empty final MP4")
+    file.unlink()
+    return out
+
+
 def handler(event):
+    begin = time.monotonic()
+    metrics = {}
     stage, pid = "workflow", None
     try:
         graph = build_graph(event["input"])
@@ -268,26 +294,38 @@ def handler(event):
         print("[ready]", source["class_type"], fields["width"], fields["height"],
               "frames", fields["length"], "vae", graph["9859:9854"]["inputs"]["vae_name"],
               "decode_audio", "9580" in graph)
+        metrics.update(frames=fields["length"], audio="9580" in graph,
+                       refiner="9574" in graph, video_audio="ref_video_audios.ref_video_audio_0" in fields,
+                       audio_refs=sum(k.startswith("ref_audios.") for k in fields))
         if event["input"].get("check_only") is True:
-            return {"status": "ready", "nodes": len(graph)}
+            return {"status": "ready", "nodes": len(graph), "metrics": metrics}
         stage = "validation"
         pid = api("/prompt", {"prompt": graph}, timeout=60)["prompt_id"]
         print("[queued]", pid, "nodes", len(graph))
         stage = "execution"
         file = wait_result(pid, graph)
+        metrics["comfy_seconds"] = round(time.monotonic() - begin, 2)
+        if event["input"].get("exact_duration") is True:
+            stage = "conform"
+            seconds = float(event["input"].get("duration", 10))
+            file = conform(file, fields["length"], seconds, "9580" in graph)
+            metrics["output_frames"] = round(seconds * 24)
         stage = "s3"
+        upload_start = time.monotonic()
         video = upload(file, pid)
+        metrics["upload_seconds"] = round(time.monotonic() - upload_start, 2)
+        metrics["total_seconds"] = round(time.monotonic() - begin, 2)
         print("[uploaded]", pid, file.stat().st_size, "bytes")
         try:
             file.unlink()
         except OSError:
             print("[warning] local MP4 cleanup failed")
-        return {"status": "success", "prompt_id": pid, "videos": [video]}
+        return {"status": "success", "prompt_id": pid, "videos": [video], "metrics": metrics}
     except Exception as exc:
         message = f"{stage}: {type(exc).__name__}: {safe(exc)}"
         print("[failure]", pid, message)
         return {"status": "incomplete_or_failed", "prompt_id": pid, "stage": stage,
-                "error": message, "videos": []}
+                "error": message, "videos": [], "metrics": metrics}
 
 
 if __name__ == "__main__":
