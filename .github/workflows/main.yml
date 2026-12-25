@@ -21,6 +21,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Test video graph and handler without GPU
+        run: |
+          python3 -m py_compile rp_handler.py minimax_s3_loader.py
+          python3 -m unittest -v test_video
+
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
@@ -34,5 +39,6 @@ jobs:
           file: ./Dockerfile
           push: true
           tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/minimax-h3-h100:v1
-            ${{ secrets.DOCKERHUB_USERNAME }}/minimax-h3-h100:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/minimax-h3-h100:v2-test
+            ${{ secrets.DOCKERHUB_USERNAME }}/minimax-h3-h100:test-${{ github.sha }}
+
